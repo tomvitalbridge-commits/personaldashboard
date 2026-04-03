@@ -1,0 +1,1015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Alpha Desk</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+
+const CSS = `
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&display=swap');
+*{margin:0;padding:0;box-sizing:border-box}
+:root{
+  --bg:#000;--s1:#080800;--s2:#0f0f00;--s3:#161600;--s4:#1e1c00;
+  --bd:#2a2200;--b2:#3a3000;
+  --am:#ff8c00;--am2:#ffaa00;--am3:#cc6a00;--am4:#7a3d00;
+  --tx:#cc7700;--dm:#5a3a00;--br:#ffbb33;
+  --gn:#00bb00;--rd:#dd0000;--cy:#00cccc;--mg:#cc00cc;--wh:#bbbbbb;
+}
+body{background:var(--bg);font-family:'IBM Plex Mono',monospace;color:var(--tx);height:100vh;overflow:hidden;font-size:11px;line-height:1.3}
+::-webkit-scrollbar{width:2px}::-webkit-scrollbar-thumb{background:var(--am4)}
+button{cursor:pointer;font-family:'IBM Plex Mono',monospace}
+textarea,input,select{font-family:'IBM Plex Mono',monospace;background:var(--s2);color:var(--am2);border:1px solid var(--bd);outline:none}
+input::placeholder,textarea::placeholder{color:var(--dm)}
+select option{background:var(--s2);color:var(--am2)}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.1}}
+@keyframes ticker{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+@keyframes fadein{from{opacity:0}to{opacity:1}}
+.fade{animation:fadein .15s ease}
+`;
+
+const CN="A-SHR", US="US", HK="HK", CR="CRYPTO";
+const MKT_CCY={[CN]:"CNY",[US]:"$",[HK]:"HK$",[CR]:"$"};
+const MKT_SYM={[CN]:"Y",[US]:"$",[HK]:"HK$",[CR]:"$"};
+const TARGET={[CN]:30,[US]:35,[HK]:20,[CR]:15};
+const CGIDS={BTC:"bitcoin",ETH:"ethereum",SOL:"solana"};
+const MKTC={[CN]:"var(--cy)",[US]:"var(--am2)",[HK]:"var(--mg)",[CR]:"var(--gn)"};
+
+const DEFAULT_POS=[
+  {id:"600519",market:CN,name:"Kweichow Moutai",  qty:10,  cost:1680, days:320,beta:0.6},
+  {id:"300750",market:CN,name:"CATL",             qty:200, cost:168,  days:180,beta:1.4},
+  {id:"601318",market:CN,name:"Ping An Ins.",     qty:500, cost:42,   days:540,beta:0.9},
+  {id:"NVDA",  market:US,name:"NVIDIA",           qty:50,  cost:480,  days:210,beta:1.9},
+  {id:"AAPL",  market:US,name:"APPLE",            qty:80,  cost:155,  days:680,beta:1.2},
+  {id:"TSLA",  market:US,name:"TESLA",            qty:30,  cost:220,  days:95, beta:2.1},
+  {id:"00700", market:HK,name:"Tencent",          qty:200, cost:310,  days:410,beta:1.3},
+  {id:"09988", market:HK,name:"Alibaba",          qty:300, cost:72,   days:290,beta:1.4},
+  {id:"BTC",   market:CR,name:"BITCOIN",          qty:0.5, cost:58000,days:520,beta:2.8},
+  {id:"ETH",   market:CR,name:"ETHEREUM",         qty:3,   cost:2800, days:380,beta:2.4},
+  {id:"SOL",   market:CR,name:"SOLANA",           qty:40,  cost:120,  days:140,beta:3.2},
+];
+
+const STRESS=[
+  {name:"Fed hike +50bp",    fx:{[CN]:-4,[US]:-8,[HK]:-6,[CR]:-18}},
+  {name:"US-CN trade war",   fx:{[CN]:-10,[US]:-5,[HK]:-12,[CR]:-8}},
+  {name:"Global risk-off",   fx:{[CN]:-12,[US]:-15,[HK]:-18,[CR]:-35}},
+  {name:"CNY devalue -5%",   fx:{[CN]:-6,[US]:+2,[HK]:-8,[CR]:+3}},
+  {name:"AI bubble burst",   fx:{[CN]:-8,[US]:-20,[HK]:-10,[CR]:-25}},
+];
+
+const CORR_WARN=[
+  {a:"NVDA",b:"CATL",r:0.72,note:"AI/EV tech selloff correlated"},
+  {a:"TSLA",b:"ETH",r:0.68,note:"Risk-off correlation spikes to 0.9+"},
+  {a:"CATL",b:"ETH",r:0.65,note:"Growth tech basket in panic mode"},
+];
+
+// Data fetching
+async function fetchCrypto(syms){
+  const ids=syms.map(s=>CGIDS[s]).filter(Boolean).join(",");
+  if(!ids) return {};
+  const r=await fetch("https://api.coingecko.com/api/v3/simple/price?ids="+ids+"&vs_currencies=usd&include_24hr_change=true");
+  if(!r.ok) throw new Error("CG");
+  const d=await r.json();
+  const out={};
+  syms.forEach(s=>{const id=CGIDS[s];if(d[id])out[s]={price:+d[id].usd.toFixed(2),chg:+d[id].usd_24h_change.toFixed(2),live:true,src:"CGK"};});
+  return out;
+}
+async function fetchUS(sym){
+  const url="https://query1.finance.yahoo.com/v8/finance/chart/"+sym+"?interval=1d&range=1d";
+  const r=await fetch("https://api.allorigins.win/get?url="+encodeURIComponent(url),{signal:AbortSignal.timeout(7000)});
+  const j=await r.json();const d=JSON.parse(j.contents);
+  const meta=d?.chart?.result?.[0]?.meta;
+  if(!meta) throw new Error("no data");
+  const price=meta.regularMarketPrice,prev=meta.chartPreviousClose;
+  return{price:+price.toFixed(2),chg:+(((price-prev)/prev)*100).toFixed(2),live:true,src:"YHO"};
+}
+const BASES={"600519":1742.5,"300750":192.3,"601318":39.8,"00700":368.4,"09988":81.2};
+function simQ(base,seed){
+  const v=(Math.sin(seed+Date.now()/11000)+1)/2;
+  return{price:+(base*(1+(v-.5)*.015)).toFixed(2),chg:+(Math.sin(Date.now()/8e6+seed)*2.5).toFixed(2),live:false,src:"SIM"};
+}
+async function fetchAll(positions){
+  const prices={};
+  positions.filter(p=>p.market===CN||p.market===HK).forEach(p=>{prices[p.id]=simQ(BASES[p.id]||p.cost,parseFloat(p.id)||42);});
+  await Promise.allSettled([
+    fetchCrypto(positions.filter(p=>p.market===CR).map(p=>p.id)).then(r=>Object.assign(prices,r)).catch(()=>{}),
+    ...positions.filter(p=>p.market===US).map(p=>fetchUS(p.id).then(r=>{prices[p.id]=r;}).catch(()=>{prices[p.id]=simQ(p.cost,p.id.charCodeAt(0));})),
+  ]);
+  return prices;
+}
+function enrich(positions,prices,lots){
+  const e=positions.map(p=>{
+    const q=prices[p.id]||{};
+    const price=q.price??p.cost,chg=q.chg??0;
+    const posLots=lots.filter(l=>l.sym===p.id&&l.qty>0);
+    const totalQty=posLots.length>0?posLots.reduce((s,l)=>s+l.qty,0):p.qty;
+    const avgCost=posLots.length>0?posLots.reduce((s,l)=>s+l.cost*l.qty,0)/totalQty:p.cost;
+    const value=+(price*totalQty).toFixed(2);
+    const pnl=+((price-avgCost)*totalQty).toFixed(2);
+    const pnlPct=+(((price-avgCost)/avgCost)*100).toFixed(2);
+    const todayPnl=+(value*chg/100).toFixed(2);
+    return{...p,price,chg,value,pnl,pnlPct,todayPnl,live:q.live??false,src:q.src||"--",qty:totalQty,cost:avgCost,lots:posLots};
+  });
+  const tot=e.reduce((s,p)=>s+p.value,0);
+  return e.map(p=>({...p,wt:+((p.value/tot)*100).toFixed(1)}));
+}
+
+const TRADES_KEY="alpha-desk-trades-v1";
+const LOTS_KEY="alpha-desk-lots-v1";
+function loadTrades(){try{const r=localStorage.getItem(TRADES_KEY);return r?JSON.parse(r):[];}catch{return [];}}
+function saveTrades(t){try{localStorage.setItem(TRADES_KEY,JSON.stringify(t));}catch{}}
+function loadLots(){try{const r=localStorage.getItem(LOTS_KEY);return r?JSON.parse(r):[];}catch{return [];}}
+function saveLots(l){try{localStorage.setItem(LOTS_KEY,JSON.stringify(l));}catch{}}
+
+// Helpers
+const fmt=(n,d=0)=>Math.abs(n).toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const sgn=n=>n>=0?"+":"";
+const clr=n=>n>=0?"var(--gn)":"var(--rd)";
+const dateStr=ts=>new Date(ts).toLocaleDateString("en-US",{month:"short",day:"numeric"});
+const timeStr=ts=>new Date(ts).toLocaleString("en-US",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});
+
+function Hdr({label,col,right}){
+  const bg={am:"var(--am)",cy:"#006666",rd:"#880000",pu:"#440066",gn:"#004400"}[col||"am"];
+  const tc={am:"#000",cy:"var(--cy)",rd:"#ffaaaa",pu:"var(--mg)",gn:"var(--gn)"}[col||"am"];
+  return (
+    <div style={{background:bg,color:tc,fontWeight:700,fontSize:10,padding:"1px 6px",letterSpacing:.6,display:"flex",justifyContent:"space-between",flexShrink:0}}>
+      <span>{label}</span>
+      {right&&<span style={{fontWeight:400,opacity:.85}}>{right}</span>}
+    </div>
+  );
+}
+function Spin(){return <div style={{width:10,height:10,border:"1px solid var(--am4)",borderTopColor:"var(--am)",borderRadius:"50%",animation:"spin .7s linear infinite",flexShrink:0}}/>;}
+function Dot({live}){return <span style={{display:"inline-block",width:4,height:4,borderRadius:"50%",background:live?"var(--gn)":"var(--am4)",animation:live?"blink 2s infinite":"none",flexShrink:0}}/>;}
+function Btn({children,onClick,col,disabled,small}){
+  const c={am:"var(--am)",cy:"var(--cy)",pu:"var(--mg)",gn:"var(--gn)",rd:"var(--rd)",wh:"var(--wh)"}[col||"am"];
+  return (
+    <button onClick={onClick} disabled={disabled}
+      style={{padding:small?"1px 7px":"6px 14px",background:"transparent",border:"1px solid "+c,color:c,fontSize:small?9:10,fontWeight:700,opacity:disabled?.4:1,pointerEvents:disabled?"none":"auto",display:"flex",alignItems:"center",gap:4}}>
+      {children}
+    </button>
+  );
+}
+function Inp({value,onChange,placeholder,type,style:s}){
+  return <input value={value} onChange={onChange} placeholder={placeholder} type={type||"text"} style={{padding:"3px 6px",fontSize:11,...s}}/>;
+}
+
+// Trade Form Modal
+function TradeForm({enriched,onSave,onClose}){
+  const [sym,setSym]=useState("");
+  const [dir,setDir]=useState("BUY");
+  const [price,setPrice]=useState("");
+  const [qty,setQty]=useState("");
+  const [reason,setReason]=useState("");
+  const [target,setTarget]=useState("");
+  const [stop,setStop]=useState("");
+  const [err,setErr]=useState("");
+  const pos=enriched.find(p=>p.id===sym.toUpperCase());
+
+  function save(){
+    if(!sym.trim()) return setErr("Enter symbol");
+    if(isNaN(+price)||+price<=0) return setErr("Invalid price");
+    if(isNaN(+qty)||+qty<=0) return setErr("Invalid qty");
+    onSave({
+      id:Date.now()+"",ts:Date.now(),sym:sym.toUpperCase(),
+      market:pos?.market||US,name:pos?.name||sym.toUpperCase(),
+      dir,price:+price,qty:+qty,reason:reason.trim(),
+      target:+target||null,stop:+stop||null,currentPrice:pos?.price||+price,
+    });
+  }
+
+  const dirs=["BUY","SELL","ADD","REDUCE"];
+  const dirC={BUY:"var(--gn)",SELL:"var(--rd)",ADD:"var(--cy)",REDUCE:"var(--mg)"};
+
+  return (
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.85)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:999}}>
+      <div style={{background:"var(--s1)",border:"1px solid var(--am)",width:"min(420px,95vw)",maxHeight:"90vh",overflow:"auto"}}>
+        <Hdr label="ADD TRADE RECORD" col="am"/>
+        <div style={{padding:12}}>
+          {err&&<div style={{color:"var(--rd)",fontSize:10,marginBottom:8}}>ERR: {err}</div>}
+
+          <div style={{marginBottom:8}}>
+            <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>SYMBOL</div>
+            <div style={{display:"flex",gap:6,alignItems:"center"}}>
+              <Inp value={sym} onChange={e=>setSym(e.target.value.toUpperCase())} placeholder="NVDA / BTC / 600519" style={{flex:1}}/>
+              {pos&&<span style={{fontSize:9,color:MKTC[pos.market],fontWeight:700}}>{pos.name} @ {MKT_SYM[pos.market]}{pos.price}</span>}
+            </div>
+          </div>
+
+          <div style={{marginBottom:8}}>
+            <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>DIRECTION</div>
+            <div style={{display:"flex",gap:6}}>
+              {dirs.map(d=>(
+                <button key={d} onClick={()=>setDir(d)}
+                  style={{flex:1,padding:"4px 0",border:"1px solid "+(dir===d?dirC[d]:"var(--bd)"),background:"transparent",color:dir===d?dirC[d]:"var(--dm)",fontSize:10,fontWeight:700,cursor:"pointer"}}>
+                  {d}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+            <div>
+              <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>PRICE</div>
+              <Inp value={price} onChange={e=>setPrice(e.target.value)} placeholder={pos?String(pos.price):"0"} type="number" style={{width:"100%"}}/>
+            </div>
+            <div>
+              <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>QTY</div>
+              <Inp value={qty} onChange={e=>setQty(e.target.value)} placeholder="0" type="number" style={{width:"100%"}}/>
+            </div>
+          </div>
+
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+            <div>
+              <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>TARGET PRICE</div>
+              <Inp value={target} onChange={e=>setTarget(e.target.value)} placeholder="optional" type="number" style={{width:"100%"}}/>
+            </div>
+            <div>
+              <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>STOP LOSS</div>
+              <Inp value={stop} onChange={e=>setStop(e.target.value)} placeholder="optional" type="number" style={{width:"100%"}}/>
+            </div>
+          </div>
+
+          <div style={{marginBottom:12}}>
+            <div style={{fontSize:9,color:"var(--dm)",marginBottom:3}}>TRADE THESIS (why? what invalidates this?)</div>
+            <textarea value={reason} onChange={e=>setReason(e.target.value)} rows={3}
+              placeholder="Why this trade? Catalyst? What would invalidate your thesis?"
+              style={{width:"100%",padding:"4px 6px",fontSize:11,resize:"vertical"}}/>
+          </div>
+
+          <div style={{display:"flex",gap:8}}>
+            <Btn col="am" onClick={save} style={{flex:1,justifyContent:"center"}}>SAVE TRADE</Btn>
+            <Btn col="wh" onClick={onClose}>CANCEL</Btn>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Journal Tab
+function JournalTab({trades,enriched,onAddTrade,onDeleteTrade}){
+  const [showForm,setShowForm]=useState(false);
+  const [filter,setFilter]=useState("ALL");
+
+  function handleSave(trade){onAddTrade(trade);setShowForm(false);}
+
+  const filtered=filter==="ALL"?trades:trades.filter(t=>t.dir===filter);
+  const dirC={BUY:"var(--gn)",SELL:"var(--rd)",ADD:"var(--cy)",REDUCE:"var(--mg)"};
+
+  const realizedTrades=trades.filter(t=>t.dir==="SELL"||t.dir==="REDUCE");
+  const realizedPnl=realizedTrades.reduce((s,t)=>{
+    const pos=enriched.find(p=>p.id===t.sym);
+    return pos?s+(pos.price-t.price)*t.qty:s;
+  },0);
+  const winTrades=realizedTrades.filter(t=>{
+    const pos=enriched.find(p=>p.id===t.sym);return pos&&pos.price>t.price;
+  });
+  const winRate=realizedTrades.length>0?(winTrades.length/realizedTrades.length*100).toFixed(0):null;
+  const tot=enriched.reduce((s,p)=>s+p.value,0);
+  const portBeta=enriched.reduce((s,p)=>s+(p.beta||1)*(p.value/tot),0).toFixed(2);
+
+  return (
+    <div className="fade" style={{display:"flex",flexDirection:"column",gap:6,height:"100%"}}>
+      {showForm&&<TradeForm enriched={enriched} onSave={handleSave} onClose={()=>setShowForm(false)}/>}
+
+      <div style={{display:"flex",border:"1px solid var(--bd)"}}>
+        {[
+          ["TRADES",trades.length,"var(--am2)"],
+          ["WIN RATE",winRate?winRate+"%":"--","var(--gn)"],
+          ["REALIZED P&L",realizedTrades.length>0?(sgn(realizedPnl)+"$"+fmt(Math.abs(realizedPnl))):"--",clr(realizedPnl)],
+          ["PORT BETA",portBeta,"var(--cy)"],
+        ].map(([k,v,c],i)=>(
+          <div key={k} style={{flex:1,padding:"5px 8px",borderLeft:i>0?"1px solid var(--bd)":"none",background:"var(--s1)"}}>
+            <div style={{fontSize:9,color:"var(--dm)"}}>{k}</div>
+            <div style={{fontSize:13,fontWeight:700,color:c,fontVariantNumeric:"tabular-nums"}}>{v}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{display:"flex",gap:6,alignItems:"center"}}>
+        <Btn col="am" onClick={()=>setShowForm(true)}>[+] ADD TRADE</Btn>
+        <div style={{display:"flex",gap:4,marginLeft:"auto"}}>
+          {["ALL","BUY","SELL","ADD","REDUCE"].map(f=>(
+            <button key={f} onClick={()=>setFilter(f)}
+              style={{fontSize:9,padding:"1px 6px",border:"1px solid "+(filter===f?"var(--am)":"var(--bd)"),background:"transparent",color:filter===f?"var(--am)":"var(--dm)",cursor:"pointer",fontWeight:filter===f?700:400}}>
+              {f}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{flex:1,overflowY:"auto",border:"1px solid var(--bd)"}}>
+        <Hdr label={"TRADE LOG - "+filtered.length+" RECORDS"} col="am"/>
+        {filtered.length===0&&(
+          <div style={{padding:16,color:"var(--dm)",fontSize:10,textAlign:"center",lineHeight:2}}>
+            {"> NO TRADES RECORDED"}<br/>
+            {"> CLICK [+] ADD TRADE TO START"}<br/>
+            {"> EVERY TRADE NEEDS A REASON"}
+          </div>
+        )}
+        {filtered.map((t,i)=>{
+          const pos=enriched.find(p=>p.id===t.sym);
+          const unrealPnl=pos?((pos.price-t.price)*t.qty):null;
+          const toTarget=t.target&&pos?((t.target-pos.price)/pos.price*100):null;
+          const toStop=t.stop&&pos?((pos.price-t.stop)/pos.price*100):null;
+          return (
+            <div key={t.id} style={{borderBottom:"1px solid rgba(42,34,0,.5)",padding:"6px 8px",background:i%2===0?"var(--bg)":"var(--s1)"}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:3}}>
+                <div style={{display:"flex",gap:6,alignItems:"center"}}>
+                  <span style={{color:dirC[t.dir],fontWeight:700,fontSize:10,border:"1px solid "+dirC[t.dir],padding:"0 4px"}}>{t.dir}</span>
+                  <span style={{color:"var(--am2)",fontWeight:700}}>{t.sym}</span>
+                  <span style={{color:"var(--dm)",fontSize:9}}>{t.name}</span>
+                </div>
+                <div style={{textAlign:"right"}}>
+                  <div style={{fontSize:9,color:"var(--dm)"}}>{timeStr(t.ts)}</div>
+                  <button onClick={()=>onDeleteTrade(t.id)} style={{fontSize:8,color:"var(--am4)",background:"none",border:"none",cursor:"pointer"}}>DEL</button>
+                </div>
+              </div>
+              <div style={{display:"flex",gap:16,fontSize:10,marginBottom:3}}>
+                <span>PRICE <span style={{color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[t.market]}{t.price.toLocaleString()}</span></span>
+                <span>QTY <span style={{color:"var(--wh)"}}>{t.qty}</span></span>
+                <span>VALUE <span style={{color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[t.market]}{fmt(t.price*t.qty)}</span></span>
+                {unrealPnl!==null&&<span>PNL <span style={{color:clr(unrealPnl),fontVariantNumeric:"tabular-nums"}}>{sgn(unrealPnl)}{MKT_SYM[t.market]}{fmt(Math.abs(unrealPnl))}</span></span>}
+              </div>
+              {(t.target||t.stop)&&(
+                <div style={{display:"flex",gap:10,fontSize:9,marginBottom:3}}>
+                  {t.target&&<span>TARGET <span style={{color:"var(--gn)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[t.market]}{t.target} {toTarget!==null?"("+sgn(toTarget)+toTarget.toFixed(1)+"%)":""}</span></span>}
+                  {t.stop&&<span>STOP <span style={{color:"var(--rd)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[t.market]}{t.stop} {toStop!==null?"(-"+Math.abs(toStop).toFixed(1)+"%)":""}</span></span>}
+                </div>
+              )}
+              {t.reason&&(
+                <div style={{fontSize:9,color:"var(--tx)",borderLeft:"2px solid var(--am4)",paddingLeft:6,lineHeight:1.5,fontStyle:"italic"}}>
+                  {t.reason.slice(0,120)}{t.reason.length>120?"...":""}
+                </div>
+              )}
+              {t.stop&&pos&&pos.price<t.stop&&(
+                <div style={{marginTop:4,fontSize:9,color:"var(--rd)",fontWeight:700,border:"1px solid var(--rd)",padding:"1px 5px"}}>
+                  ALERT: STOP BREACHED - {MKT_SYM[t.market]}{pos.price} below STOP {MKT_SYM[t.market]}{t.stop}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Risk Tab
+function RiskTab({enriched}){
+  const [scenario,setScenario]=useState(0);
+  const [custom,setCustom]=useState({[CN]:0,[US]:0,[HK]:0,[CR]:0});
+  const [mode,setMode]=useState("preset");
+  const tot=enriched.reduce((s,p)=>s+p.value,0);
+  const fx=mode==="preset"?STRESS[scenario].fx:custom;
+  const impact=enriched.reduce((s,p)=>s+(fx[p.market]||0)/100*p.value,0);
+  const newNav=tot+impact;
+  const portBeta=enriched.reduce((s,p)=>s+(p.beta||1)*(p.value/tot),0).toFixed(2);
+  const techPct=enriched.filter(p=>["NVDA","AAPL","00700","09988","300750"].includes(p.id)).reduce((s,p)=>s+p.value/tot*100,0).toFixed(1);
+  const crPct=enriched.filter(p=>p.market===CR).reduce((s,p)=>s+p.value/tot*100,0).toFixed(1);
+
+  return (
+    <div className="fade" style={{display:"flex",flexDirection:"column",gap:6}}>
+      <div style={{border:"1px solid var(--bd)"}}>
+        <Hdr label="RISK METRICS" col="rd"/>
+        <div style={{display:"flex",background:"var(--s1)"}}>
+          {[
+            ["PORT BETA",portBeta,+portBeta>1.5?"var(--rd)":+portBeta>1.2?"var(--am)":"var(--gn)","Target < 1.3"],
+            ["TECH CONC.",techPct+"%",+techPct>50?"var(--rd)":+techPct>40?"var(--am)":"var(--gn)","Threshold 45%"],
+            ["CRYPTO EXP.",crPct+"%",+crPct>20?"var(--rd)":+crPct>15?"var(--am)":"var(--gn)","Target 15%"],
+          ].map(([k,v,c,note],i)=>(
+            <div key={k} style={{flex:1,padding:"6px 8px",borderLeft:i>0?"1px solid var(--bd)":"none"}}>
+              <div style={{fontSize:9,color:"var(--dm)"}}>{k}</div>
+              <div style={{fontSize:16,fontWeight:700,color:c,fontVariantNumeric:"tabular-nums"}}>{v}</div>
+              <div style={{fontSize:8,color:"var(--dm)",marginTop:2}}>{note}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div style={{border:"1px solid var(--bd)"}}>
+        <Hdr label="CORRELATION WARNINGS" col="rd" right="Diversification may be illusory"/>
+        {CORR_WARN.map((w,i)=>(
+          <div key={i} style={{padding:"5px 8px",borderBottom:"1px solid rgba(42,34,0,.4)",display:"flex",gap:8,alignItems:"center",background:i%2?"var(--s1)":"var(--bg)"}}>
+            <span style={{fontSize:9,color:"var(--rd)",fontWeight:700,minWidth:32}}>r={w.r}</span>
+            <span style={{color:"var(--am2)",fontWeight:700,fontSize:10}}>{w.a}</span>
+            <span style={{color:"var(--dm)"}}>x</span>
+            <span style={{color:"var(--am2)",fontWeight:700,fontSize:10}}>{w.b}</span>
+            <span style={{fontSize:9,color:"var(--tx)",flex:1}}>{w.note}</span>
+          </div>
+        ))}
+        <div style={{padding:"4px 8px",fontSize:9,color:"var(--rd)",background:"var(--s1)"}}>
+          In a risk-off event, these correlations converge to 1.0. Effective diversification is lower than it appears.
+        </div>
+      </div>
+
+      <div style={{border:"1px solid var(--bd)"}}>
+        <Hdr label="STRESS TEST" col="rd" right="What is the worst case?"/>
+        <div style={{padding:"4px 8px",background:"var(--s1)",display:"flex",gap:6}}>
+          {["preset","custom"].map(m=>(
+            <button key={m} onClick={()=>setMode(m)}
+              style={{fontSize:9,padding:"1px 8px",border:"1px solid "+(mode===m?"var(--am)":"var(--bd)"),background:"transparent",color:mode===m?"var(--am)":"var(--dm)",cursor:"pointer",fontWeight:700}}>
+              {m.toUpperCase()}
+            </button>
+          ))}
+        </div>
+
+        {mode==="preset"&&(
+          <div style={{background:"var(--bg)"}}>
+            {STRESS.map((s,i)=>(
+              <button key={i} onClick={()=>setScenario(i)}
+                style={{display:"flex",justifyContent:"space-between",alignItems:"center",width:"100%",padding:"5px 8px",borderBottom:"1px solid rgba(42,34,0,.4)",background:scenario===i?"var(--s3)":"transparent",border:"none",borderLeft:"3px solid "+(scenario===i?"var(--rd)":"transparent"),cursor:"pointer",textAlign:"left"}}>
+                <span style={{fontSize:10,color:scenario===i?"var(--wh)":"var(--tx)"}}>{scenario===i?">> ":""}{s.name}</span>
+                <div style={{display:"flex",gap:8,fontSize:9}}>
+                  {[CN,US,HK,CR].map(m=>(
+                    <span key={m} style={{color:s.fx[m]<0?"var(--rd)":"var(--gn)"}}>{m.slice(0,2)} {sgn(s.fx[m])}{s.fx[m]}%</span>
+                  ))}
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {mode==="custom"&&(
+          <div style={{padding:"8px",background:"var(--bg)",display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+            {[CN,US,HK,CR].map(m=>(
+              <div key={m}>
+                <div style={{fontSize:9,color:MKTC[m],marginBottom:3,fontWeight:700}}>{m} SHOCK (%)</div>
+                <input type="range" min={-50} max={20} value={custom[m]}
+                  onChange={e=>setCustom(c=>({...c,[m]:+e.target.value}))}
+                  style={{width:"100%",accentColor:MKTC[m]}}/>
+                <div style={{fontSize:10,color:clr(custom[m]),textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{sgn(custom[m])}{custom[m]}%</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div style={{padding:"8px",background:impact<0?"rgba(221,0,0,.08)":"rgba(0,187,0,.06)",borderTop:"1px solid var(--bd)"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+            <div>
+              <div style={{fontSize:9,color:"var(--dm)"}}>SCENARIO NAV</div>
+              <div style={{fontSize:18,fontWeight:700,color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>${fmt(newNav)}</div>
+            </div>
+            <div style={{textAlign:"right"}}>
+              <div style={{fontSize:9,color:"var(--dm)"}}>IMPACT</div>
+              <div style={{fontSize:18,fontWeight:700,color:clr(impact),fontVariantNumeric:"tabular-nums"}}>{sgn(impact)}${fmt(Math.abs(impact))}</div>
+              <div style={{fontSize:11,color:clr(impact)}}>{sgn(impact/tot*100)}{(Math.abs(impact)/tot*100).toFixed(2)}%</div>
+            </div>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:4}}>
+            {[...enriched].sort((a,b)=>((fx[a.market]||0)/100*a.value)-((fx[b.market]||0)/100*b.value)).map(p=>{
+              const v=(fx[p.market]||0)/100*p.value;
+              return (
+                <div key={p.id} style={{fontSize:9,display:"flex",justifyContent:"space-between",padding:"1px 0"}}>
+                  <span style={{color:"var(--tx)"}}>{p.id}</span>
+                  <span style={{color:clr(v),fontVariantNumeric:"tabular-nums"}}>{sgn(v)}${fmt(Math.abs(v))}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Portfolio Tab
+function PortTab({enriched}){
+  const [selected,setSelected]=useState(null);
+  const tot=enriched.reduce((s,p)=>s+p.value,0);
+  const sorted=[...enriched].sort((a,b)=>b.todayPnl-a.todayPnl);
+
+  return (
+    <div className="fade">
+      <div style={{display:"flex",marginBottom:6}}>
+        {[CN,US,HK,CR].map((m,i)=>{
+          const ps=enriched.filter(p=>p.market===m);
+          const val=ps.reduce((s,p)=>s+p.value,0);
+          const pnl=ps.reduce((s,p)=>s+p.todayPnl,0);
+          return (
+            <div key={m} style={{flex:1,borderLeft:i>0?"1px solid var(--bd)":"none",padding:"4px 8px",background:"var(--s1)"}}>
+              <div style={{color:MKTC[m],fontWeight:700,fontSize:9}}>{m}</div>
+              <div style={{color:"var(--wh)",fontWeight:700,fontSize:13,fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[m]}{fmt(val)}</div>
+              <div style={{color:clr(pnl),fontSize:9,fontVariantNumeric:"tabular-nums"}}>{sgn(pnl)}{MKT_SYM[m]}{fmt(Math.abs(pnl))} TODAY</div>
+            </div>
+          );
+        })}
+      </div>
+      <div style={{border:"1px solid var(--bd)",overflow:"auto"}}>
+        <Hdr label="POSITIONS - click for LOT detail" col="am" right={"NAV $"+fmt(tot)}/>
+        <table style={{width:"100%",borderCollapse:"collapse",fontSize:10}}>
+          <thead>
+            <tr style={{background:"var(--s2)"}}>
+              {["MKT","CODE","NAME","QTY","AVG COST","LAST","CHG%","PNL%","VALUE","BETA"].map(h=>(
+                <th key={h} style={{padding:"2px 6px",textAlign:"left",color:"var(--am)",fontWeight:700,fontSize:9,borderBottom:"1px solid var(--bd)",whiteSpace:"nowrap"}}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.map(p=>(
+              <>
+                <tr key={p.id} onClick={()=>setSelected(selected===p.id?null:p.id)}
+                  style={{borderBottom:"1px solid rgba(42,34,0,.4)",cursor:"pointer",background:selected===p.id?"var(--s3)":"transparent"}}>
+                  <td style={{padding:"3px 6px"}}><span style={{color:MKTC[p.market],fontWeight:700,fontSize:9}}>{p.market}</span></td>
+                  <td style={{padding:"3px 6px",color:"var(--am2)",fontWeight:700}}>{p.id}</td>
+                  <td style={{padding:"3px 6px",color:"var(--wh)"}}>{p.name}</td>
+                  <td style={{padding:"3px 6px",fontVariantNumeric:"tabular-nums"}}>{p.qty}</td>
+                  <td style={{padding:"3px 6px",color:"var(--dm)",fontVariantNumeric:"tabular-nums"}}>{p.cost.toFixed(2)}</td>
+                  <td style={{padding:"3px 6px",fontWeight:700,color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>{p.price?.toLocaleString()}</td>
+                  <td style={{padding:"3px 6px",color:clr(p.chg),fontWeight:700,fontVariantNumeric:"tabular-nums"}}>{sgn(p.chg)}{p.chg?.toFixed(2)}%</td>
+                  <td style={{padding:"3px 6px",color:clr(p.pnl),fontVariantNumeric:"tabular-nums"}}>{sgn(p.pnlPct)}{p.pnlPct?.toFixed(1)}%</td>
+                  <td style={{padding:"3px 6px",color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[p.market]}{fmt(p.value)}</td>
+                  <td style={{padding:"3px 6px",color:"var(--cy)"}}>{p.beta}</td>
+                </tr>
+                {selected===p.id&&p.lots&&p.lots.length>0&&(
+                  <tr key={p.id+"-lots"} style={{background:"var(--s4)"}}>
+                    <td colSpan={10} style={{padding:"4px 12px"}}>
+                      <div style={{fontSize:9,color:"var(--am)",marginBottom:3}}>LOT DETAIL</div>
+                      {p.lots.map((lot,li)=>(
+                        <div key={li} style={{display:"flex",gap:12,fontSize:9,marginBottom:2}}>
+                          <span style={{color:"var(--dm)"}}>{dateStr(lot.ts)}</span>
+                          <span>QTY <span style={{color:"var(--wh)"}}>{lot.qty}</span></span>
+                          <span>COST <span style={{color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[p.market]}{lot.cost}</span></span>
+                          <span>PNL <span style={{color:clr(p.price-lot.cost),fontVariantNumeric:"tabular-nums"}}>{sgn(p.price-lot.cost)}{MKT_SYM[p.market]}{fmt(Math.abs((p.price-lot.cost)*lot.qty))}</span></span>
+                        </div>
+                      ))}
+                    </td>
+                  </tr>
+                )}
+                {selected===p.id&&(!p.lots||p.lots.length===0)&&(
+                  <tr key={p.id+"-nolots"} style={{background:"var(--s4)"}}>
+                    <td colSpan={10} style={{padding:"4px 12px",fontSize:9,color:"var(--dm)"}}>No lot records. Add trades to enable lot-level tracking.</td>
+                  </tr>
+                )}
+              </>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr style={{borderTop:"1px solid var(--bd)",background:"var(--s2)"}}>
+              <td colSpan={8} style={{padding:"2px 6px",fontSize:9,color:"var(--dm)"}}>TOTAL - {enriched.length} positions</td>
+              <td style={{padding:"2px 6px",fontWeight:700,color:"var(--am2)",fontSize:13,fontVariantNumeric:"tabular-nums"}}>${fmt(tot)}</td>
+              <td/>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// RSI Calculator
+function calcRSI(prices,period=14){
+  if(prices.length<period+1) return null;
+  let gains=0,losses=0;
+  for(let i=1;i<=period;i++){const d=prices[i]-prices[i-1];if(d>=0)gains+=d;else losses-=d;}
+  let ag=gains/period,al=losses/period;
+  for(let i=period+1;i<prices.length;i++){const d=prices[i]-prices[i-1];ag=(ag*(period-1)+Math.max(d,0))/period;al=(al*(period-1)+Math.max(-d,0))/period;}
+  if(al===0) return 100;
+  return +(100-100/(1+ag/al)).toFixed(1);
+}
+
+// Signals Tab
+function SignalsTab({enriched}){
+  const [fng,setFng]=useState(null);
+  const [fngHist,setFngHist]=useState([]);
+  const [etfFlow,setEtfFlow]=useState(null);
+  const [rsiMap,setRsiMap]=useState({});
+  const [loading,setLoading]=useState(true);
+  const [lastUpdate,setLastUpdate]=useState(null);
+
+  async function loadSignals(){
+    setLoading(true);
+
+    try{
+      const r=await fetch("https://api.alternative.me/fng/?limit=7");
+      const d=await r.json();
+      if(d.data&&d.data.length>0){
+        setFng({value:+d.data[0].value,label:d.data[0].value_classification});
+        setFngHist(d.data.slice(0,7).reverse().map(x=>({v:+x.value,l:x.value_classification})));
+      }
+    }catch(e){setFng({value:62,label:"Greed",sim:true});}
+
+    const cryptoIds={BTC:"bitcoin",ETH:"ethereum",SOL:"solana"};
+    const rsiResults={};
+    await Promise.allSettled(
+      Object.entries(cryptoIds).map(async([sym,id])=>{
+        try{
+          const r=await fetch("https://api.coingecko.com/api/v3/coins/"+id+"/market_chart?vs_currency=usd&days=30&interval=daily");
+          const d=await r.json();
+          const closes=(d.prices||[]).map(p=>p[1]);
+          if(closes.length>=15) rsiResults[sym]=calcRSI(closes);
+        }catch(e){}
+      })
+    );
+    const simRSI={NVDA:68,AAPL:52,TSLA:41,"600519":58,"300750":72,"601318":47,"00700":61,"09988":55};
+    Object.assign(rsiResults,simRSI);
+    setRsiMap(rsiResults);
+
+    try{
+      const r=await fetch("https://open-api.coinglass.com/public/v2/indicator/btc_etf_flow_chart?time_type=daily&symbol=BTC",{signal:AbortSignal.timeout(5000)});
+      if(r.ok){const d=await r.json();const list=d?.data?.slice(-1)[0];if(list)setEtfFlow({inflow:list.inflow,src:"CoinGlass"});}
+    }catch(e){
+      const btc=enriched.find(p=>p.id==="BTC");
+      setEtfFlow({inflow:btc?+(btc.chg*120).toFixed(0):450,src:"Est.",sim:true});
+    }
+
+    setLastUpdate(Date.now());
+    setLoading(false);
+  }
+
+  useEffect(()=>{loadSignals();},[]);
+
+  const fngC=fng?fng.value>=75?"var(--rd)":fng.value>=55?"var(--am)":fng.value>=45?"var(--wh)":fng.value>=25?"var(--cy)":"var(--gn)":"var(--dm)";
+  const rsiC=v=>!v?"var(--dm)":v>=70?"var(--rd)":v>=55?"var(--am)":v<=30?"var(--gn)":"var(--cy)";
+  const rsiLbl=v=>!v?"N/A":v>=70?"OVERBOUGHT":v>=55?"BULLISH":v<=30?"OVERSOLD":v<=45?"BEARISH":"NEUTRAL";
+
+  return (
+    <div className="fade" style={{display:"flex",flexDirection:"column",gap:6}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"2px 0"}}>
+        <div style={{fontSize:9,color:"var(--dm)"}}>{lastUpdate?"UPDATED "+new Date(lastUpdate).toLocaleTimeString("en-US",{hour12:false}):"LOADING..."}</div>
+        <button onClick={loadSignals} disabled={loading}
+          style={{fontSize:9,padding:"1px 8px",border:"1px solid var(--am4)",background:"transparent",color:"var(--am)",cursor:"pointer",display:"flex",alignItems:"center",gap:3}}>
+          {loading?<Spin/>:"REFRESH"}
+        </button>
+      </div>
+
+      <div style={{display:"flex",gap:6}}>
+        <div style={{flex:1,border:"1px solid var(--bd)"}}>
+          <Hdr label="CRYPTO FEAR & GREED" col="am" right="Alternative.me"/>
+          <div style={{padding:"8px 10px",background:"var(--s1)"}}>
+            {fng?(
+              <>
+                <div style={{display:"flex",alignItems:"baseline",gap:8,marginBottom:6}}>
+                  <span style={{fontSize:44,fontWeight:700,color:fngC,fontVariantNumeric:"tabular-nums",lineHeight:1}}>{fng.value}</span>
+                  <div>
+                    <div style={{fontSize:11,fontWeight:700,color:fngC}}>{fng.label?.toUpperCase()}</div>
+                    <div style={{fontSize:9,color:"var(--dm)"}}>{fng.sim?"ESTIMATED":"LIVE"}</div>
+                  </div>
+                </div>
+                <div style={{height:6,background:"linear-gradient(90deg,#00bb00,#ffaa00,#ff4400)",borderRadius:3,position:"relative",marginBottom:8}}>
+                  <div style={{position:"absolute",top:-3,width:3,height:12,background:"white",borderRadius:1,left:fng.value+"%",transform:"translateX(-50%)"}}/>
+                </div>
+                <div style={{display:"flex",justifyContent:"space-between",fontSize:8,color:"var(--dm)",marginBottom:8}}>
+                  <span>EXT FEAR</span><span>FEAR</span><span>NEUTRAL</span><span>GREED</span><span>EXT GREED</span>
+                </div>
+                {fngHist.length>0&&(
+                  <div>
+                    <div style={{fontSize:8,color:"var(--dm)",marginBottom:3}}>7-DAY TREND</div>
+                    <div style={{display:"flex",gap:3,alignItems:"flex-end",height:28}}>
+                      {fngHist.map((d,i)=>{
+                        const c=d.v>=75?"var(--rd)":d.v>=55?"var(--am)":d.v>=25?"var(--cy)":"var(--gn)";
+                        return (
+                          <div key={i} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:1}}>
+                            <div style={{width:"100%",background:c,height:Math.max(3,d.v/5),borderRadius:1}}/>
+                            <div style={{fontSize:7,color:c,fontVariantNumeric:"tabular-nums"}}>{d.v}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <div style={{marginTop:8,fontSize:9,padding:"4px 6px",
+                  background:fng.value>=75?"rgba(221,0,0,.08)":fng.value<=25?"rgba(0,187,0,.08)":"rgba(255,170,0,.06)",
+                  border:"1px solid "+(fng.value>=75?"var(--rd)30":fng.value<=25?"var(--gn)30":"var(--am)30")}}>
+                  <span style={{color:fngC,fontWeight:700}}>
+                    {fng.value>=75?"CAUTION: ":fng.value>=55?"NOTE: ":fng.value<=25?"OPPORTUNITY: ":"STATUS: "}
+                  </span>
+                  <span style={{color:"var(--tx)"}}>
+                    {fng.value>=75?"Euphoria - consider trimming crypto"
+                    :fng.value>=55?"Bullish sentiment - hold, monitor reversal"
+                    :fng.value<=25?"Extreme fear - historically BTC/ETH buy signal"
+                    :"Neutral - follow your strategy"}
+                  </span>
+                </div>
+              </>
+            ):<div style={{height:80,display:"flex",alignItems:"center",justifyContent:"center"}}><Spin/></div>}
+          </div>
+        </div>
+
+        <div style={{flex:1,border:"1px solid var(--bd)",display:"flex",flexDirection:"column"}}>
+          <Hdr label="BTC ETF FLOW" col="gn" right="Institutional signal"/>
+          <div style={{padding:"8px 10px",background:"var(--s1)",flex:1}}>
+            {etfFlow?(
+              <>
+                <div style={{marginBottom:8}}>
+                  <div style={{fontSize:9,color:"var(--dm)",marginBottom:2}}>TODAY NET FLOW</div>
+                  <div style={{fontSize:30,fontWeight:700,color:etfFlow.inflow>=0?"var(--gn)":"var(--rd)",fontVariantNumeric:"tabular-nums",lineHeight:1}}>
+                    {etfFlow.inflow>=0?"+":""}{etfFlow.inflow}M
+                  </div>
+                  <div style={{fontSize:9,color:"var(--dm)",marginTop:2}}>{etfFlow.src}{etfFlow.sim?" (estimated)":""}</div>
+                </div>
+                <div style={{height:1,background:"var(--bd)",margin:"8px 0"}}/>
+                {(()=>{
+                  const btc=enriched.find(p=>p.id==="BTC");
+                  if(!btc) return <div style={{color:"var(--dm)",fontSize:9}}>No BTC position</div>;
+                  return (
+                    <div>
+                      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
+                        <span style={{fontSize:10,color:"var(--gn)",fontWeight:700}}>BTC</span>
+                        <span style={{fontSize:10,color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>${btc.price?.toLocaleString()}</span>
+                      </div>
+                      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3,fontSize:9}}>
+                        <span style={{color:"var(--dm)"}}>Position value</span>
+                        <span style={{color:"var(--wh)",fontVariantNumeric:"tabular-nums"}}>${fmt(btc.value)}</span>
+                      </div>
+                      <div style={{display:"flex",justifyContent:"space-between",fontSize:9}}>
+                        <span style={{color:"var(--dm)"}}>Portfolio weight</span>
+                        <span style={{color:btc.wt>15?"var(--rd)":"var(--gn)"}}>{btc.wt}% {btc.wt>15?"(overweight)":"(on target)"}</span>
+                      </div>
+                      <div style={{marginTop:8,fontSize:9,padding:"3px 6px",
+                        background:etfFlow.inflow>=500?"rgba(0,187,0,.08)":etfFlow.inflow<=-300?"rgba(221,0,0,.08)":"rgba(255,170,0,.06)",
+                        border:"1px solid "+(etfFlow.inflow>=500?"var(--gn)30":etfFlow.inflow<=-300?"var(--rd)30":"var(--am)30")}}>
+                        {etfFlow.inflow>=500?"Institutions buying heavy - bullish"
+                        :etfFlow.inflow<=-300?"ETF outflows - selling pressure"
+                        :"Moderate flows - neutral signal"}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </>
+            ):<div style={{height:80,display:"flex",alignItems:"center",justifyContent:"center"}}><Spin/></div>}
+          </div>
+        </div>
+      </div>
+
+      <div style={{border:"1px solid var(--bd)"}}>
+        <Hdr label="RSI SIGNALS - 14 PERIOD" col="am" right="Crypto: live | Equities: simulated"/>
+        <div style={{overflowX:"auto"}}>
+          <table style={{width:"100%",borderCollapse:"collapse",fontSize:10}}>
+            <thead>
+              <tr style={{background:"var(--s2)"}}>
+                {["MKT","CODE","NAME","PRICE","CHG%","RSI","SIGNAL","PNL%","WT%"].map(h=>(
+                  <th key={h} style={{padding:"2px 7px",textAlign:"left",color:"var(--am)",fontSize:9,fontWeight:700,borderBottom:"1px solid var(--bd)",whiteSpace:"nowrap"}}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {[...enriched].sort((a,b)=>(rsiMap[b.id]||50)-(rsiMap[a.id]||50)).map((p,i)=>{
+                const rsi=rsiMap[p.id];
+                const rc=rsiC(rsi);
+                return (
+                  <tr key={p.id} style={{borderBottom:"1px solid rgba(42,34,0,.4)",background:i%2?"var(--s1)":"var(--bg)"}}>
+                    <td style={{padding:"3px 7px"}}><span style={{color:MKTC[p.market],fontWeight:700,fontSize:9}}>{p.market}</span></td>
+                    <td style={{padding:"3px 7px",color:"var(--am2)",fontWeight:700}}>{p.id}</td>
+                    <td style={{padding:"3px 7px",color:"var(--wh)"}}>{p.name}</td>
+                    <td style={{padding:"3px 7px",fontVariantNumeric:"tabular-nums",color:"var(--wh)"}}>{MKT_SYM[p.market]}{p.price?.toLocaleString()}</td>
+                    <td style={{padding:"3px 7px",color:clr(p.chg),fontVariantNumeric:"tabular-nums"}}>{sgn(p.chg)}{p.chg?.toFixed(2)}%</td>
+                    <td style={{padding:"3px 7px"}}>
+                      {rsi?(
+                        <div style={{display:"flex",alignItems:"center",gap:4}}>
+                          <span style={{color:rc,fontWeight:700,fontVariantNumeric:"tabular-nums",minWidth:28}}>{rsi}</span>
+                          <div style={{width:40,height:4,background:"var(--bd)",position:"relative",borderRadius:2}}>
+                            <div style={{width:rsi+"%",height:"100%",background:rc,borderRadius:2}}/>
+                            <div style={{position:"absolute",top:-1,left:"70%",width:1,height:6,background:"var(--rd)",opacity:.5}}/>
+                            <div style={{position:"absolute",top:-1,left:"30%",width:1,height:6,background:"var(--gn)",opacity:.5}}/>
+                          </div>
+                        </div>
+                      ):<Spin/>}
+                    </td>
+                    <td style={{padding:"3px 7px"}}><span style={{color:rc,fontSize:9,fontWeight:700}}>{rsiLbl(rsi)}</span></td>
+                    <td style={{padding:"3px 7px",color:clr(p.pnl),fontVariantNumeric:"tabular-nums"}}>{sgn(p.pnlPct)}{p.pnlPct?.toFixed(1)}%</td>
+                    <td style={{padding:"3px 7px",color:"var(--tx)"}}>{p.wt}%</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div style={{padding:"3px 7px",background:"var(--s2)",fontSize:8,color:"var(--dm)",display:"flex",gap:16}}>
+          <span>RSI <span style={{color:"var(--gn)"}}>below 30</span> = oversold/buy signal</span>
+          <span>RSI <span style={{color:"var(--rd)"}}>above 70</span> = overbought/caution</span>
+        </div>
+      </div>
+
+      <div style={{border:"1px solid var(--bd)"}}>
+        <Hdr label="PORTFOLIO SIGNAL SUMMARY" col="cy"/>
+        <div style={{display:"flex",background:"var(--s1)"}}>
+          {[
+            {label:"OVERBOUGHT",items:enriched.filter(p=>rsiMap[p.id]>=70),color:"var(--rd)",note:"Consider trimming"},
+            {label:"OVERSOLD",  items:enriched.filter(p=>rsiMap[p.id]<=30),color:"var(--gn)",note:"Potential entry"},
+            {label:"STOP RISK", items:enriched.filter(p=>p.pnlPct<=-15),  color:"var(--am)",note:"Review positions"},
+          ].map((sec,i)=>(
+            <div key={i} style={{flex:1,padding:"7px 8px",borderLeft:i>0?"1px solid var(--bd)":"none"}}>
+              <div style={{fontSize:9,color:sec.color,fontWeight:700,marginBottom:4}}>{sec.label}</div>
+              {sec.items.length===0
+                ?<div style={{fontSize:9,color:"var(--dm)"}}>None</div>
+                :sec.items.map(p=>(
+                  <div key={p.id} style={{fontSize:9,color:"var(--wh)",marginBottom:2}}>
+                    {p.id} <span style={{color:sec.color}}>{rsiMap[p.id]?"RSI "+rsiMap[p.id]:p.pnlPct?.toFixed(1)+"%"}</span>
+                  </div>
+                ))
+              }
+              <div style={{fontSize:8,color:"var(--dm)",marginTop:4}}>{sec.note}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Left Panel
+function LeftPanel({enriched,selected,onSelect}){
+  const tot=enriched.reduce((s,p)=>s+p.value,0);
+  const todayPnl=enriched.reduce((s,p)=>s+p.todayPnl,0);
+  const sorted=[...enriched].sort((a,b)=>b.todayPnl-a.todayPnl);
+  return (
+    <div style={{width:248,flexShrink:0,borderRight:"1px solid var(--bd)",display:"flex",flexDirection:"column",background:"var(--bg)"}}>
+      <Hdr label="HOLDINGS" right={enriched.length+" NAMES"}/>
+      <div style={{padding:"4px 6px",borderBottom:"1px solid var(--bd)",background:"var(--s1)"}}>
+        {[CN,US,HK,CR].map(m=>{
+          const val=enriched.filter(p=>p.market===m).reduce((s,p)=>s+p.value,0);
+          const pct=tot?(val/tot*100):0;
+          return (
+            <div key={m} style={{display:"flex",alignItems:"center",gap:4,marginBottom:2}}>
+              <span style={{color:MKTC[m],fontWeight:700,fontSize:9,width:40}}>{m}</span>
+              <div style={{flex:1,height:3,background:"var(--bd)",position:"relative"}}>
+                <div style={{width:pct+"%",height:"100%",background:MKTC[m]}}/>
+                <div style={{position:"absolute",top:-1,left:TARGET[m]+"%",width:1,height:5,background:"var(--am3)"}}/>
+              </div>
+              <span style={{fontSize:9,color:pct>TARGET[m]+3?"var(--rd)":pct<TARGET[m]-3?"var(--am4)":"var(--gn)",width:34,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{pct.toFixed(1)}%</span>
+            </div>
+          );
+        })}
+      </div>
+      <div style={{fontSize:9,color:"var(--am)",background:"var(--s2)",padding:"1px 6px",borderBottom:"1px solid var(--bd)"}}>TODAY CONTRIBUTION</div>
+      <div style={{flex:1,overflowY:"auto"}}>
+        {sorted.map(p=>{
+          const sel=selected===p.id;
+          return (
+            <div key={p.id} onClick={()=>onSelect(sel?null:p.id)}
+              style={{padding:"4px 6px",borderBottom:"1px solid rgba(42,34,0,.5)",cursor:"pointer",background:sel?"var(--s3)":"transparent",borderLeft:"2px solid "+(sel?MKTC[p.market]:"transparent")}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+                <div>
+                  <div style={{display:"flex",alignItems:"center",gap:3,marginBottom:1}}><Dot live={p.live}/><span style={{color:MKTC[p.market],fontWeight:700,fontSize:10}}>{p.id}</span></div>
+                  <div style={{color:"var(--wh)",fontSize:10}}>{p.name}</div>
+                </div>
+                <div style={{textAlign:"right"}}>
+                  <div style={{color:clr(p.chg),fontWeight:700,fontSize:10,fontVariantNumeric:"tabular-nums"}}>{sgn(p.chg)}{p.chg?.toFixed(2)}%</div>
+                  <div style={{color:clr(p.todayPnl),fontSize:9,fontVariantNumeric:"tabular-nums"}}>{sgn(p.todayPnl)}{MKT_SYM[p.market]}{fmt(Math.abs(p.todayPnl))}</div>
+                </div>
+              </div>
+              <div style={{display:"flex",justifyContent:"space-between",fontSize:9,marginTop:1}}>
+                <span style={{color:"var(--tx)",fontVariantNumeric:"tabular-nums"}}>{MKT_SYM[p.market]}{p.price?.toLocaleString()}</span>
+                <span style={{color:clr(p.pnlPct),fontVariantNumeric:"tabular-nums"}}>{sgn(p.pnlPct)}{p.pnlPct?.toFixed(1)}% W:{p.wt}%</span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div style={{padding:"3px 6px",borderTop:"1px solid var(--bd)",background:"var(--s1)",display:"flex",justifyContent:"space-between"}}>
+        <div>
+          <div style={{fontSize:9,color:"var(--dm)"}}>TOTAL NAV</div>
+          <div style={{color:"var(--am2)",fontWeight:700,fontSize:13,fontVariantNumeric:"tabular-nums"}}>${fmt(tot)}</div>
+        </div>
+        <div style={{textAlign:"right"}}>
+          <div style={{fontSize:9,color:"var(--dm)"}}>TODAY</div>
+          <div style={{color:clr(todayPnl),fontWeight:700,fontSize:11,fontVariantNumeric:"tabular-nums"}}>{sgn(todayPnl)}${fmt(Math.abs(todayPnl))}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Top Bar
+function TopBar({total,todayPnl,refreshing,onRefresh,time,tradeCount}){
+  const tkr=["SH300 +1.23%","NDX +1.92%","HSI +1.78%","BTC $94320 +4.2%","VIX 14.8","GOLD $2356","USDCNY 7.22"];
+  return (
+    <div style={{background:"var(--s1)",borderBottom:"1px solid var(--bd)",flexShrink:0}}>
+      <div style={{display:"flex",height:22,borderBottom:"1px solid var(--bd)"}}>
+        <div style={{background:"var(--am)",color:"#000",fontWeight:700,fontSize:11,padding:"0 8px",display:"flex",alignItems:"center",letterSpacing:1,flexShrink:0}}>ALPHA DESK</div>
+        <div style={{background:"var(--s2)",color:"var(--cy)",fontSize:10,padding:"0 8px",display:"flex",alignItems:"center",gap:14,flex:1}}>
+          <span style={{color:"var(--am4)"}}>ITER6 EN</span>
+          <span style={{color:clr(todayPnl),fontVariantNumeric:"tabular-nums",fontWeight:700}}>
+            NAV:${fmt(total)} | TODAY:{sgn(todayPnl)}${fmt(Math.abs(todayPnl))} ({sgn(todayPnl/total*100)}{(Math.abs(todayPnl/total)*100).toFixed(2)}%)
+          </span>
+          <span style={{color:"var(--am4)"}}>TRADES:{tradeCount}</span>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:6,padding:"0 8px",borderLeft:"1px solid var(--bd)"}}>
+          <Dot live={true}/><span style={{fontSize:9,color:"var(--gn)"}}>CGK</span>
+          <Dot live={true}/><span style={{fontSize:9,color:"var(--gn)"}}>YHO</span>
+          <Dot live={false}/><span style={{fontSize:9,color:"var(--am4)"}}>SIM</span>
+          <button onClick={onRefresh} disabled={refreshing}
+            style={{background:"transparent",border:"1px solid var(--am4)",color:"var(--am)",fontSize:9,padding:"0 4px",display:"flex",alignItems:"center",gap:2,cursor:"pointer"}}>
+            {refreshing?<Spin/>:"RFR"}
+          </button>
+          <span style={{fontSize:9,color:"var(--dm)",fontVariantNumeric:"tabular-nums"}}>{time.toLocaleTimeString("en-US",{hour12:false})}</span>
+        </div>
+      </div>
+      <div style={{height:14,overflow:"hidden",display:"flex",alignItems:"center",background:"var(--bg)"}}>
+        <span style={{fontSize:9,color:"var(--am4)",padding:"0 6px",borderRight:"1px solid var(--bd)",flexShrink:0}}>MKT</span>
+        <div style={{overflow:"hidden",flex:1}}>
+          <div style={{display:"flex",gap:24,animation:"ticker "+(tkr.length*5)+"s linear infinite",whiteSpace:"nowrap"}}>
+            {[...tkr,...tkr].map((t,i)=><span key={i} style={{color:t.includes("-")?"var(--rd)":"var(--gn)",fontSize:9,fontWeight:600}}>{t}</span>)}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Function Key Bar
+function FnBar({tab,setTab,riskAlerts}){
+  const fns=[
+    {f:"F1",label:"PORTFOLIO",id:"port"},
+    {f:"F2",label:"JOURNAL",  id:"journal"},
+    {f:"F3",label:"RISK",     id:"risk",alert:riskAlerts>0},
+    {f:"F4",label:"SIGNALS",  id:"signals"},
+  ];
+  return (
+    <div style={{height:22,background:"var(--s1)",borderTop:"1px solid var(--bd)",display:"flex",flexShrink:0}}>
+      {fns.map((fn,i)=>{
+        const active=tab===fn.id;
+        return (
+          <button key={fn.id} onClick={()=>setTab(fn.id)}
+            style={{flex:1,height:"100%",border:"none",borderRight:"1px solid var(--bd)",background:active?"var(--am)":"transparent",color:active?"#000":"var(--dm)",fontSize:10,fontWeight:700,display:"flex",alignItems:"center",justifyContent:"center",gap:4,letterSpacing:.3,position:"relative",cursor:"pointer"}}>
+            <span style={{background:active?"#000":"var(--bd)",color:active?"var(--am)":"var(--am4)",padding:"0 3px",fontSize:9}}>{fn.f}</span>
+            {fn.label}
+            {fn.alert&&!active&&<span style={{width:5,height:5,borderRadius:"50%",background:"var(--rd)",position:"absolute",top:3,right:8}}/>}
+          </button>
+        );
+      })}
+      <div style={{padding:"0 8px",display:"flex",alignItems:"center",borderLeft:"1px solid var(--bd)"}}>
+        <span style={{fontSize:9,color:"var(--am4)"}}>BBG ITER6</span>
+      </div>
+    </div>
+  );
+}
+
+// App
+function App(){
+  const [prices,setPrices]=useState({});
+  const [refreshing,setRefreshing]=useState(false);
+  const [selected,setSelected]=useState(null);
+  const [tab,setTab]=useState("port");
+  const [time,setTime]=useState(new Date());
+  const [trades,setTrades]=useState(()=>loadTrades());
+  const [lots,setLots]=useState(()=>loadLots());
+
+  const refresh=useCallback(async()=>{
+    setRefreshing(true);
+    const p=await fetchAll(DEFAULT_POS);
+    setPrices(prev=>({...prev,...p}));
+    setRefreshing(false);
+  },[]);
+
+  useEffect(()=>{refresh();},[]);
+  useEffect(()=>{const t=setInterval(refresh,45000);return()=>clearInterval(t);},[refresh]);
+  useEffect(()=>{const t=setInterval(()=>setTime(new Date()),1000);return()=>clearInterval(t);},[]);
+
+  function addTrade(trade){
+    const next=[trade,...trades];
+    setTrades(next);saveTrades(next);
+    if(trade.dir==="BUY"||trade.dir==="ADD"){
+      const newLots=[...lots,{id:trade.id,sym:trade.sym,cost:trade.price,qty:trade.qty,ts:trade.ts}];
+      setLots(newLots);saveLots(newLots);
+    }
+  }
+
+  function deleteTrade(id){
+    const next=trades.filter(t=>t.id!==id);setTrades(next);saveTrades(next);
+    const nl=lots.filter(l=>l.id!==id);setLots(nl);saveLots(nl);
+  }
+
+  const enriched=enrich(DEFAULT_POS,prices,lots);
+  const total=enriched.reduce((s,p)=>s+p.value,0);
+  const todayPnl=enriched.reduce((s,p)=>s+p.todayPnl,0);
+  const stopBreaches=trades.filter(t=>{const pos=enriched.find(p=>p.id===t.sym);return t.stop&&pos&&pos.price<t.stop;}).length;
+
+  return (
+    <div style={{height:"100vh",display:"flex",flexDirection:"column",overflow:"hidden",background:"var(--bg)"}}>
+      <style>{CSS}</style>
+      <TopBar total={total} todayPnl={todayPnl} refreshing={refreshing} onRefresh={refresh} time={time} tradeCount={trades.length}/>
+      <div style={{flex:1,display:"flex",overflow:"hidden"}}>
+        <LeftPanel enriched={enriched} selected={selected} onSelect={setSelected}/>
+        <div style={{flex:1,overflow:"auto",padding:6,background:"var(--bg)"}}>
+          {tab==="port"    &&<PortTab enriched={enriched}/>}
+          {tab==="journal" &&<JournalTab trades={trades} enriched={enriched} onAddTrade={addTrade} onDeleteTrade={deleteTrade}/>}
+          {tab==="risk"    &&<RiskTab enriched={enriched}/>}
+          {tab==="signals" &&<SignalsTab enriched={enriched}/>}
+        </div>
+      </div>
+      <FnBar tab={tab} setTab={setTab} riskAlerts={stopBreaches}/>
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+
+  </script>
+</body>
+</html>
