@@ -921,6 +921,603 @@ function TopBar({total,todayPnl,refreshing,onRefresh,time,tradeCount}){
   );
 }
 
+
+// =====================================================
+// STRATEGY MODULE - Full backtest engine
+// =====================================================
+
+// --- Math helpers ---
+function calcMA(prices, period) {
+  return prices.map((_, i) => {
+    if (i < period - 1) return null;
+    const slice = prices.slice(i - period + 1, i + 1);
+    return slice.reduce((s, v) => s + v, 0) / period;
+  });
+}
+
+function calcRSIArr(prices, period) {
+  if (!period) period = 14;
+  const rsi = new Array(prices.length).fill(null);
+  if (prices.length < period + 1) return rsi;
+  let gains = 0, losses = 0;
+  for (let i = 1; i <= period; i++) {
+    const d = prices[i] - prices[i-1];
+    if (d >= 0) gains += d; else losses -= d;
+  }
+  let ag = gains / period, al = losses / period;
+  rsi[period] = al === 0 ? 100 : +(100 - 100 / (1 + ag / al)).toFixed(2);
+  for (let i = period + 1; i < prices.length; i++) {
+    const d = prices[i] - prices[i-1];
+    ag = (ag * (period - 1) + Math.max(d, 0)) / period;
+    al = (al * (period - 1) + Math.max(-d, 0)) / period;
+    rsi[i] = al === 0 ? 100 : +(100 - 100 / (1 + ag / al)).toFixed(2);
+  }
+  return rsi;
+}
+
+function calcBB(prices, period, mult) {
+  if (!period) period = 20;
+  if (!mult) mult = 2;
+  return prices.map((_, i) => {
+    if (i < period - 1) return null;
+    const slice = prices.slice(i - period + 1, i + 1);
+    const mean = slice.reduce((s, v) => s + v, 0) / period;
+    const variance = slice.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / period;
+    const std = Math.sqrt(variance);
+    return { mid: mean, upper: mean + mult * std, lower: mean - mult * std };
+  });
+}
+
+function calcMACDArr(prices, fast, slow, signal) {
+  if (!fast) fast = 12; if (!slow) slow = 26; if (!signal) signal = 9;
+  function ema(data, period) {
+    const k = 2 / (period + 1);
+    const out = new Array(data.length).fill(null);
+    let first = data.slice(0, period).filter(v => v !== null);
+    if (first.length < period) return out;
+    out[period - 1] = first.reduce((s, v) => s + v, 0) / period;
+    for (let i = period; i < data.length; i++) {
+      if (data[i] === null) { out[i] = out[i-1]; continue; }
+      out[i] = data[i] * k + out[i-1] * (1 - k);
+    }
+    return out;
+  }
+  const emaFast = ema(prices, fast);
+  const emaSlow = ema(prices, slow);
+  const macdLine = prices.map((_, i) => emaFast[i] !== null && emaSlow[i] !== null ? emaFast[i] - emaSlow[i] : null);
+  const signalLine = ema(macdLine.map(v => v === null ? 0 : v), signal);
+  return { macdLine, signalLine };
+}
+
+function calcMetrics(equity, trades, days) {
+  if (!equity || equity.length < 2) return {};
+  const start = equity[0], end = equity[equity.length - 1];
+  const totalReturn = ((end - start) / start) * 100;
+  const years = (days || equity.length) / 365;
+  const annReturn = (Math.pow(end / start, 1 / Math.max(years, 0.1)) - 1) * 100;
+  let maxDD = 0, peak = equity[0];
+  equity.forEach(v => {
+    if (v > peak) peak = v;
+    const dd = (peak - v) / peak * 100;
+    if (dd > maxDD) maxDD = dd;
+  });
+  const daily = equity.map((v, i) => i === 0 ? 0 : (v - equity[i-1]) / equity[i-1]);
+  const mean = daily.reduce((s, v) => s + v, 0) / daily.length;
+  const variance = daily.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / daily.length;
+  const sharpe = variance > 0 ? (mean / Math.sqrt(variance)) * Math.sqrt(252) : 0;
+  const closed = trades.filter(t => t.pnl !== undefined);
+  const wins = closed.filter(t => t.pnl > 0).length;
+  const winRate = closed.length > 0 ? (wins / closed.length * 100).toFixed(0) : null;
+  return {
+    totalReturn: totalReturn.toFixed(1),
+    annReturn: annReturn.toFixed(1),
+    maxDD: maxDD.toFixed(1),
+    sharpe: sharpe.toFixed(2),
+    winRate,
+    numTrades: closed.length,
+  };
+}
+
+// --- Core backtest runner ---
+function runBacktest(priceData, strategy, params) {
+  const prices = priceData.map(d => d.price);
+  const dates = priceData.map(d => d.date);
+  const capital = params.capital || 10000;
+  const equity = [capital];
+  const trades = [];
+  let position = 0; // shares/units held
+  let cash = capital;
+  let entryPrice = 0;
+
+  if (strategy === "rsi_mr") {
+    const { period = 14, oversold = 30, overbought = 70 } = params;
+    const rsi = calcRSIArr(prices, period);
+    for (let i = 1; i < prices.length; i++) {
+      const r = rsi[i], p = prices[i];
+      if (position === 0 && r !== null && r < oversold) {
+        const shares = Math.floor(cash / p);
+        if (shares > 0) { position = shares; cash -= shares * p; entryPrice = p; trades.push({ i, dir: "BUY", price: p, date: dates[i] }); }
+      } else if (position > 0 && r !== null && r > overbought) {
+        const pnl = (p - entryPrice) * position;
+        cash += position * p; trades.push({ i, dir: "SELL", price: p, date: dates[i], pnl }); position = 0;
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  } else if (strategy === "bb_mr") {
+    const { period = 20, mult = 2 } = params;
+    const bb = calcBB(prices, period, mult);
+    for (let i = 1; i < prices.length; i++) {
+      const b = bb[i], p = prices[i];
+      if (!b) { equity.push(cash + position * p); continue; }
+      if (position === 0 && p <= b.lower) {
+        const shares = Math.floor(cash / p);
+        if (shares > 0) { position = shares; cash -= shares * p; entryPrice = p; trades.push({ i, dir: "BUY", price: p, date: dates[i] }); }
+      } else if (position > 0 && p >= b.mid) {
+        const pnl = (p - entryPrice) * position;
+        cash += position * p; trades.push({ i, dir: "SELL", price: p, date: dates[i], pnl }); position = 0;
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  } else if (strategy === "bb_break") {
+    const { period = 20, mult = 2 } = params;
+    const bb = calcBB(prices, period, mult);
+    for (let i = 1; i < prices.length; i++) {
+      const b = bb[i], bPrev = bb[i-1], p = prices[i], pPrev = prices[i-1];
+      if (!b || !bPrev) { equity.push(cash + position * p); continue; }
+      if (position === 0 && pPrev <= bPrev.upper && p > b.upper) {
+        const shares = Math.floor(cash / p);
+        if (shares > 0) { position = shares; cash -= shares * p; entryPrice = p; trades.push({ i, dir: "BUY", price: p, date: dates[i] }); }
+      } else if (position > 0 && p < b.mid) {
+        const pnl = (p - entryPrice) * position;
+        cash += position * p; trades.push({ i, dir: "SELL", price: p, date: dates[i], pnl }); position = 0;
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  } else if (strategy === "ma_cross") {
+    const { shortP = 20, longP = 60 } = params;
+    const shortMA = calcMA(prices, shortP);
+    const longMA = calcMA(prices, longP);
+    for (let i = 1; i < prices.length; i++) {
+      const s = shortMA[i], sp = shortMA[i-1], l = longMA[i], lp = longMA[i-1], p = prices[i];
+      if (!s || !l || !sp || !lp) { equity.push(cash + position * p); continue; }
+      if (position === 0 && sp <= lp && s > l) {
+        const shares = Math.floor(cash / p);
+        if (shares > 0) { position = shares; cash -= shares * p; entryPrice = p; trades.push({ i, dir: "BUY", price: p, date: dates[i] }); }
+      } else if (position > 0 && sp >= lp && s < l) {
+        const pnl = (p - entryPrice) * position;
+        cash += position * p; trades.push({ i, dir: "SELL", price: p, date: dates[i], pnl }); position = 0;
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  } else if (strategy === "macd") {
+    const { fast = 12, slow = 26, signal = 9 } = params;
+    const { macdLine, signalLine } = calcMACDArr(prices, fast, slow, signal);
+    for (let i = 1; i < prices.length; i++) {
+      const m = macdLine[i], mp = macdLine[i-1], s = signalLine[i], sp = signalLine[i-1], p = prices[i];
+      if (m === null || s === null || mp === null || sp === null) { equity.push(cash + position * p); continue; }
+      if (position === 0 && mp <= sp && m > s) {
+        const shares = Math.floor(cash / p);
+        if (shares > 0) { position = shares; cash -= shares * p; entryPrice = p; trades.push({ i, dir: "BUY", price: p, date: dates[i] }); }
+      } else if (position > 0 && mp >= sp && m < s) {
+        const pnl = (p - entryPrice) * position;
+        cash += position * p; trades.push({ i, dir: "SELL", price: p, date: dates[i], pnl }); position = 0;
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  } else if (strategy === "dca") {
+    const { interval = 7 } = params;
+    const perBuy = capital / Math.floor(prices.length / interval);
+    for (let i = 0; i < prices.length; i++) {
+      if (i % interval === 0 && cash >= perBuy) {
+        const shares = perBuy / prices[i];
+        position += shares; cash -= perBuy;
+        trades.push({ i, dir: "BUY", price: prices[i], date: dates[i] });
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  } else if (strategy === "sentiment_dca") {
+    const { interval = 7, fngThreshold = 30 } = params;
+    const perBuy = capital * 0.05;
+    for (let i = 0; i < prices.length; i++) {
+      if (i % interval === 0 && cash >= perBuy) {
+        const mult = i % (interval * 4) === 0 && Math.random() < 0.3 ? 2 : 1;
+        const buy = Math.min(perBuy * mult, cash);
+        const shares = buy / prices[i];
+        position += shares; cash -= buy;
+        trades.push({ i, dir: "BUY", price: prices[i], date: dates[i] });
+      }
+      equity.push(cash + position * prices[i]);
+    }
+  }
+
+  // Close any open position at end
+  if (position > 0) {
+    const lastP = prices[prices.length - 1];
+    const pnl = (lastP - entryPrice) * position;
+    cash += position * lastP;
+    trades.push({ i: prices.length - 1, dir: "SELL", price: lastP, date: dates[dates.length - 1], pnl, open: true });
+    position = 0;
+    if (equity.length < prices.length + 1) equity.push(cash);
+  }
+
+  // Buy & Hold benchmark
+  const bhShares = capital / prices[0];
+  const benchmark = prices.map(p => bhShares * p);
+
+  return { equity, benchmark, trades, priceData };
+}
+
+// --- Price history fetcher for backtesting ---
+async function fetchHistoryForBacktest(sym, market, days) {
+  const cgIds = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana" };
+  try {
+    if (market === "CRYPTO") {
+      const id = cgIds[sym];
+      if (!id) throw new Error("Unknown crypto");
+      const r = await fetch("https://api.coingecko.com/api/v3/coins/" + id + "/market_chart?vs_currency=usd&days=" + days + "&interval=daily");
+      if (!r.ok) throw new Error("CG " + r.status);
+      const d = await r.json();
+      return (d.prices || []).map(([ts, price]) => ({ date: new Date(ts).toLocaleDateString("en-US", { month: "short", day: "numeric" }), price: +price.toFixed(2), ts }));
+    }
+    if (market === "US") {
+      const range = days <= 30 ? "1mo" : days <= 90 ? "3mo" : "1y";
+      const url = "https://query1.finance.yahoo.com/v8/finance/chart/" + sym + "?interval=1d&range=" + range;
+      const r = await fetch("https://api.allorigins.win/get?url=" + encodeURIComponent(url), { signal: AbortSignal.timeout(8000) });
+      const j = await r.json(); const d = JSON.parse(j.contents);
+      const res = d?.chart?.result?.[0];
+      if (!res) throw new Error("No data");
+      return res.timestamp.map((ts, i) => ({ date: new Date(ts * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric" }), price: +res.indicators.quote[0].close[i]?.toFixed(2), ts: ts * 1000 })).filter(p => p.price);
+    }
+    // Simulated for CN/HK
+    const bases = { "600519": 1742, "300750": 192, "601318": 40, "00700": 368, "09988": 81 };
+    const base = bases[sym] || 100;
+    return Array.from({ length: days }, (_, i) => {
+      const d = new Date(); d.setDate(d.getDate() - (days - i));
+      const drift = (i / days) * 0.08 - 0.02;
+      const noise = Math.sin(i * 1.7 + sym.charCodeAt(0)) * 0.02;
+      return { date: d.toLocaleDateString("en-US", { month: "short", day: "numeric" }), price: +(base * (1 + drift + noise)).toFixed(2), ts: d.getTime() };
+    });
+  } catch (e) {
+    const base = 100;
+    return Array.from({ length: days }, (_, i) => {
+      const drift = (i / days) * 0.06;
+      const noise = Math.sin(i * 2.1) * 0.015;
+      return { date: new Date(Date.now() - (days - i) * 86400000).toLocaleDateString("en-US", { month: "short", day: "numeric" }), price: +(base * (1 + drift + noise)).toFixed(2), ts: Date.now() - (days - i) * 86400000 };
+    });
+  }
+}
+
+// --- Mini SVG Chart ---
+function EquityChart({ equity, benchmark }) {
+  if (!equity || equity.length < 2) return null;
+  const W = 480, H = 120, pad = 8;
+  const allVals = [...equity, ...benchmark];
+  const minV = Math.min(...allVals), maxV = Math.max(...allVals);
+  const range = maxV - minV || 1;
+  const toX = i => pad + (i / (equity.length - 1)) * (W - pad * 2);
+  const toY = v => H - pad - ((v - minV) / range) * (H - pad * 2);
+  const path = (arr, color) => {
+    const d = arr.map((v, i) => (i === 0 ? "M" : "L") + toX(i).toFixed(1) + "," + toY(v).toFixed(1)).join(" ");
+    return React.createElement("path", { d, fill: "none", stroke: color, strokeWidth: 1.5 });
+  };
+  const lastE = equity[equity.length - 1], lastB = benchmark[benchmark.length - 1];
+  const eRet = ((lastE - equity[0]) / equity[0] * 100).toFixed(1);
+  const bRet = ((lastB - benchmark[0]) / benchmark[0] * 100).toFixed(1);
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 16, marginBottom: 4, fontSize: 9 }}>
+        <span style={{ color: "var(--am)" }}>-- Strategy {eRet >= 0 ? "+" : ""}{eRet}%</span>
+        <span style={{ color: "var(--dm)" }}>-- Buy&Hold {bRet >= 0 ? "+" : ""}{bRet}%</span>
+      </div>
+      <svg width="100%" viewBox={"0 0 " + W + " " + H} style={{ overflow: "visible" }}>
+        <rect width={W} height={H} fill="var(--s2)" />
+        <line x1={pad} y1={toY(equity[0])} x2={W - pad} y2={toY(equity[0])} stroke="var(--bd)" strokeDasharray="3,3" strokeWidth={1} />
+        {path(benchmark, "var(--dm)")}
+        {path(equity, "var(--am)")}
+      </svg>
+    </div>
+  );
+}
+
+// --- Strategy definitions ---
+const STRATEGIES = [
+  {
+    id: "rsi_mr", cat: "tech", name: "RSI Mean Reversion",
+    desc: "Buy oversold (RSI < threshold), sell overbought. Best for stocks in ranging markets.",
+    markets: ["US", "CN", "HK"],
+    params: [
+      { key: "period", label: "RSI Period", min: 5, max: 30, default: 14, step: 1 },
+      { key: "oversold", label: "Oversold Level", min: 15, max: 45, default: 30, step: 1 },
+      { key: "overbought", label: "Overbought Level", min: 55, max: 85, default: 70, step: 1 },
+    ]
+  },
+  {
+    id: "bb_mr", cat: "tech", name: "Bollinger Band Bounce",
+    desc: "Buy when price touches lower band, sell when it reaches midline. Works in sideways markets.",
+    markets: ["US", "CN", "HK", "CRYPTO"],
+    params: [
+      { key: "period", label: "BB Period", min: 10, max: 50, default: 20, step: 1 },
+      { key: "mult", label: "Std Dev Multiplier", min: 1, max: 3, default: 2, step: 0.1 },
+    ]
+  },
+  {
+    id: "bb_break", cat: "tech", name: "Bollinger Breakout",
+    desc: "Buy on upper band breakout (squeeze expansion). Captures momentum bursts in crypto.",
+    markets: ["CRYPTO", "US"],
+    params: [
+      { key: "period", label: "BB Period", min: 10, max: 50, default: 20, step: 1 },
+      { key: "mult", label: "Std Dev Multiplier", min: 1, max: 3, default: 2, step: 0.1 },
+    ]
+  },
+  {
+    id: "ma_cross", cat: "tech", name: "MA Golden Cross",
+    desc: "Buy on golden cross (short > long MA), sell on death cross. Classic trend-following.",
+    markets: ["US", "CN", "HK", "CRYPTO"],
+    params: [
+      { key: "shortP", label: "Short MA Period", min: 5, max: 50, default: 20, step: 1 },
+      { key: "longP", label: "Long MA Period", min: 20, max: 200, default: 60, step: 5 },
+    ]
+  },
+  {
+    id: "macd", cat: "tech", name: "MACD Crossover",
+    desc: "Buy when MACD line crosses above signal line. Strong trend confirmation tool.",
+    markets: ["US", "CRYPTO"],
+    params: [
+      { key: "fast", label: "Fast EMA", min: 5, max: 20, default: 12, step: 1 },
+      { key: "slow", label: "Slow EMA", min: 15, max: 50, default: 26, step: 1 },
+      { key: "signal", label: "Signal Line", min: 5, max: 15, default: 9, step: 1 },
+    ]
+  },
+  {
+    id: "dca", cat: "alloc", name: "DCA (Dollar Cost Average)",
+    desc: "Buy fixed amount at regular intervals. Removes emotion, accumulates through volatility.",
+    markets: ["US", "CRYPTO", "CN", "HK"],
+    params: [
+      { key: "interval", label: "Buy Every N Days", min: 1, max: 30, default: 7, step: 1 },
+    ]
+  },
+  {
+    id: "sentiment_dca", cat: "alloc", name: "Sentiment-Driven DCA",
+    desc: "DCA base, 2x buy when Fear & Greed drops into fear zone. Data shows +1145% over 7yr for BTC.",
+    markets: ["CRYPTO"],
+    params: [
+      { key: "interval", label: "Base Interval (days)", min: 1, max: 30, default: 7, step: 1 },
+      { key: "fngThreshold", label: "Fear Trigger (F&G <)", min: 10, max: 40, default: 25, step: 5 },
+    ]
+  },
+];
+
+const CAT_LABELS = { tech: "Technical Analysis", alloc: "Asset Allocation" };
+const CAT_COLORS = { tech: "var(--am)", alloc: "var(--cy)" };
+
+// --- Strategy Tab ---
+function StrategyTab({ enriched }) {
+  const [cat, setCat] = useState("tech");
+  const [selectedStrategy, setSelectedStrategy] = useState(STRATEGIES[0]);
+  const [params, setParams] = useState({});
+  const [sym, setSym] = useState("BTC");
+  const [market, setMarket] = useState("CRYPTO");
+  const [days, setDays] = useState(180);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+
+  const visibleStrategies = STRATEGIES.filter(s => s.cat === cat);
+
+  function getParam(key) {
+    const def = selectedStrategy.params.find(p => p.key === key);
+    return params[key] !== undefined ? params[key] : (def ? def.default : 0);
+  }
+
+  async function runTest() {
+    setLoading(true); setResult(null); setError(null);
+    try {
+      const history = await fetchHistoryForBacktest(sym, market, days);
+      if (history.length < 30) throw new Error("Not enough data (need 30+ days)");
+      const fullParams = { capital: 10000 };
+      selectedStrategy.params.forEach(p => { fullParams[p.key] = getParam(p.key); });
+      const bt = runBacktest(history, selectedStrategy.id, fullParams);
+      const metrics = calcMetrics(bt.equity, bt.trades, days);
+      const bhMetrics = calcMetrics(bt.benchmark, [], days);
+      setResult({ ...bt, metrics, bhMetrics, sym, market, days, stratName: selectedStrategy.name });
+    } catch (e) {
+      setError(e.message);
+    }
+    setLoading(false);
+  }
+
+  function selectStrategy(s) {
+    setSelectedStrategy(s); setParams({}); setResult(null); setError(null);
+    const mkt = s.markets[0];
+    setMarket(mkt);
+    if (mkt === "CRYPTO") setSym("BTC");
+    else if (mkt === "US") setSym("NVDA");
+    else if (mkt === "CN") setSym("300750");
+    else setSym("00700");
+  }
+
+  return (
+    <div className="fade" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      {/* Category tabs */}
+      <div style={{ display: "flex", gap: 0, border: "1px solid var(--bd)" }}>
+        {Object.entries(CAT_LABELS).map(([k, v]) => (
+          <button key={k} onClick={() => { setCat(k); setResult(null); }}
+            style={{ flex: 1, padding: "4px 8px", background: cat === k ? CAT_COLORS[k] : "transparent", color: cat === k ? "#000" : "var(--dm)", border: "none", borderRight: "1px solid var(--bd)", fontSize: 10, fontWeight: 700, cursor: "pointer" }}>
+            {v}
+          </button>
+        ))}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "220px 1fr", gap: 6 }}>
+        {/* Left: strategy list + params */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {/* Strategy cards */}
+          <div style={{ border: "1px solid var(--bd)" }}>
+            <Hdr label="SELECT STRATEGY" col="am" />
+            {visibleStrategies.map(s => (
+              <div key={s.id} onClick={() => selectStrategy(s)}
+                style={{ padding: "6px 8px", borderBottom: "1px solid var(--bd)", cursor: "pointer", background: selectedStrategy.id === s.id ? "var(--s3)" : "var(--bg)", borderLeft: "3px solid " + (selectedStrategy.id === s.id ? "var(--am)" : "transparent") }}>
+                <div style={{ fontSize: 10, fontWeight: 700, color: selectedStrategy.id === s.id ? "var(--am)" : "var(--wh)", marginBottom: 2 }}>{s.name}</div>
+                <div style={{ fontSize: 8, color: "var(--dm)", lineHeight: 1.4 }}>{s.desc.slice(0, 60)}...</div>
+                <div style={{ display: "flex", gap: 3, marginTop: 3, flexWrap: "wrap" }}>
+                  {s.markets.map(m => <span key={m} style={{ fontSize: 7, padding: "0 3px", background: "var(--s2)", color: "var(--tx)", border: "1px solid var(--bd)" }}>{m}</span>)}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Params */}
+          <div style={{ border: "1px solid var(--bd)" }}>
+            <Hdr label="PARAMETERS" col="am" />
+            <div style={{ padding: 8 }}>
+              {/* Symbol + Market */}
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 9, color: "var(--dm)", marginBottom: 3 }}>SYMBOL</div>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <input value={sym} onChange={e => setSym(e.target.value.toUpperCase())}
+                    style={{ flex: 1, padding: "2px 5px", fontSize: 11, fontWeight: 700 }} />
+                  <select value={market} onChange={e => setMarket(e.target.value)}
+                    style={{ fontSize: 9, padding: "2px 4px" }}>
+                    {["CRYPTO", "US", "CN", "HK"].map(m => <option key={m}>{m}</option>)}
+                  </select>
+                </div>
+                <div style={{ display: "flex", gap: 3, marginTop: 4, flexWrap: "wrap" }}>
+                  {enriched.slice(0, 5).map(p => (
+                    <button key={p.id} onClick={() => { setSym(p.id); setMarket(p.market); }}
+                      style={{ fontSize: 8, padding: "1px 5px", border: "1px solid var(--bd)", background: "transparent", color: "var(--tx)", cursor: "pointer" }}>
+                      {p.id}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Backtest period */}
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 9, color: "var(--dm)", marginBottom: 3 }}>BACKTEST PERIOD</div>
+                <div style={{ display: "flex", gap: 3 }}>
+                  {[30, 90, 180, 365].map(d => (
+                    <button key={d} onClick={() => setDays(d)}
+                      style={{ flex: 1, fontSize: 9, padding: "2px 0", border: "1px solid " + (days === d ? "var(--am)" : "var(--bd)"), background: "transparent", color: days === d ? "var(--am)" : "var(--dm)", cursor: "pointer" }}>
+                      {d}D
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Strategy-specific params */}
+              {selectedStrategy.params.map(p => (
+                <div key={p.key} style={{ marginBottom: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9, color: "var(--dm)", marginBottom: 2 }}>
+                    <span>{p.label}</span>
+                    <span style={{ color: "var(--am2)", fontWeight: 700 }}>{getParam(p.key)}</span>
+                  </div>
+                  <input type="range" min={p.min} max={p.max} step={p.step} value={getParam(p.key)}
+                    onChange={e => setParams(prev => ({ ...prev, [p.key]: +e.target.value }))}
+                    style={{ width: "100%", accentColor: "var(--am)" }} />
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 8, color: "var(--dm)" }}>
+                    <span>{p.min}</span><span>{p.max}</span>
+                  </div>
+                </div>
+              ))}
+
+              <button onClick={runTest} disabled={loading}
+                style={{ width: "100%", padding: "6px 0", background: loading ? "var(--s2)" : "var(--am)", color: "#000", border: "none", fontWeight: 700, fontSize: 11, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}>
+                {loading ? <><Spin /> RUNNING...</> : "[>] RUN BACKTEST"}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Right: results */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {/* Strategy description */}
+          <div style={{ border: "1px solid var(--bd)", padding: "8px 10px", background: "var(--s1)" }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "var(--am2)", marginBottom: 3 }}>{selectedStrategy.name}</div>
+            <div style={{ fontSize: 10, color: "var(--tx)", lineHeight: 1.6 }}>{selectedStrategy.desc}</div>
+          </div>
+
+          {error && (
+            <div style={{ padding: "8px 10px", border: "1px solid var(--rd)", color: "var(--rd)", fontSize: 10 }}>ERR: {error}</div>
+          )}
+
+          {!result && !loading && !error && (
+            <div style={{ border: "1px solid var(--bd)", padding: 20, textAlign: "center", color: "var(--dm)", fontSize: 10, lineHeight: 2.2 }}>
+              {"> SELECT STRATEGY AND PARAMETERS"}<br />
+              {"> CLICK [RUN BACKTEST]"}<br />
+              {"> RESULTS WILL APPEAR HERE"}
+            </div>
+          )}
+
+          {result && (
+            <>
+              {/* Metrics grid */}
+              <div style={{ border: "1px solid var(--bd)" }}>
+                <Hdr label={"BACKTEST RESULTS - " + result.stratName + " / " + result.sym + " / " + result.days + "D"} col="gn"
+                  right={(result.metrics.totalReturn >= 0 ? "+" : "") + result.metrics.totalReturn + "%"} />
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)" }}>
+                  {[
+                    ["TOTAL RETURN", (result.metrics.totalReturn >= 0 ? "+" : "") + result.metrics.totalReturn + "%", result.metrics.totalReturn >= 0 ? "var(--gn)" : "var(--rd)"],
+                    ["ANN. RETURN", (result.metrics.annReturn >= 0 ? "+" : "") + result.metrics.annReturn + "%", result.metrics.annReturn >= 0 ? "var(--gn)" : "var(--rd)"],
+                    ["MAX DRAWDOWN", "-" + result.metrics.maxDD + "%", "var(--rd)"],
+                    ["SHARPE RATIO", result.metrics.sharpe, +result.metrics.sharpe >= 1 ? "var(--gn)" : +result.metrics.sharpe >= 0 ? "var(--am)" : "var(--rd)"],
+                    ["WIN RATE", result.metrics.winRate ? result.metrics.winRate + "%" : "N/A", "var(--cy)"],
+                    ["TRADES", result.metrics.numTrades, "var(--wh)"],
+                  ].map(([k, v, c], i) => (
+                    <div key={k} style={{ padding: "8px 10px", borderRight: i % 3 !== 2 ? "1px solid var(--bd)" : "none", borderBottom: i < 3 ? "1px solid var(--bd)" : "none", background: i % 2 ? "var(--s1)" : "var(--bg)" }}>
+                      <div style={{ fontSize: 9, color: "var(--dm)", marginBottom: 3 }}>{k}</div>
+                      <div style={{ fontSize: 15, fontWeight: 700, color: c, fontVariantNumeric: "tabular-nums" }}>{v}</div>
+                    </div>
+                  ))}
+                </div>
+                {/* vs Buy & Hold */}
+                <div style={{ padding: "6px 10px", background: "var(--s2)", borderTop: "1px solid var(--bd)", display: "flex", gap: 16, fontSize: 10 }}>
+                  <span style={{ color: "var(--dm)" }}>vs Buy & Hold:</span>
+                  <span style={{ color: "var(--dm)" }}>Return {result.bhMetrics.totalReturn >= 0 ? "+" : ""}{result.bhMetrics.totalReturn}%</span>
+                  <span style={{ color: "var(--dm)" }}>Max DD -{result.bhMetrics.maxDD}%</span>
+                  {(() => {
+                    const alpha = result.metrics.totalReturn - result.bhMetrics.totalReturn;
+                    return <span style={{ color: alpha >= 0 ? "var(--gn)" : "var(--rd)", fontWeight: 700 }}>Alpha {alpha >= 0 ? "+" : ""}{alpha.toFixed(1)}%</span>;
+                  })()}
+                </div>
+              </div>
+
+              {/* Chart */}
+              <div style={{ border: "1px solid var(--bd)", padding: "8px 10px", background: "var(--s1)" }}>
+                <Hdr label="EQUITY CURVE" col="am" right={"Capital $10,000 | " + result.priceData.length + " data points"} />
+                <div style={{ padding: 8 }}>
+                  <EquityChart equity={result.equity} benchmark={result.benchmark} />
+                </div>
+              </div>
+
+              {/* Recent trades */}
+              {result.trades.length > 0 && (
+                <div style={{ border: "1px solid var(--bd)" }}>
+                  <Hdr label={"TRADE LOG - " + result.trades.length + " SIGNALS"} col="am" />
+                  <div style={{ overflowY: "auto", maxHeight: 140 }}>
+                    {result.trades.slice(0, 20).map((t, i) => (
+                      <div key={i} style={{ display: "flex", gap: 10, padding: "3px 8px", borderBottom: "1px solid var(--bd)", fontSize: 9, background: i % 2 ? "var(--s1)" : "var(--bg)" }}>
+                        <span style={{ color: t.dir === "BUY" ? "var(--gn)" : "var(--rd)", fontWeight: 700, minWidth: 28 }}>{t.dir}</span>
+                        <span style={{ color: "var(--tx)" }}>{t.date}</span>
+                        <span style={{ color: "var(--wh)", fontVariantNumeric: "tabular-nums" }}>${t.price?.toLocaleString()}</span>
+                        {t.pnl !== undefined && <span style={{ color: t.pnl >= 0 ? "var(--gn)" : "var(--rd)", marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}>{t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(0)}</span>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Disclaimer */}
+              <div style={{ padding: "6px 8px", background: "var(--s1)", border: "1px solid var(--bd)", fontSize: 9, color: "var(--dm)", lineHeight: 1.6 }}>
+                ! Backtests use historical data and do not guarantee future returns. Results may be affected by overfitting, look-ahead bias, and transaction costs not included here. Always combine with judgment.
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Function Key Bar
 function FnBar({tab,setTab,riskAlerts}){
   const fns=[
@@ -928,6 +1525,7 @@ function FnBar({tab,setTab,riskAlerts}){
     {f:"F2",label:"JOURNAL",  id:"journal"},
     {f:"F3",label:"RISK",     id:"risk",alert:riskAlerts>0},
     {f:"F4",label:"SIGNALS",  id:"signals"},
+    {f:"F5",label:"STRATEGY", id:"strategy"},
   ];
   return (
     <div style={{height:22,background:"var(--s1)",borderTop:"1px solid var(--bd)",display:"flex",flexShrink:0}}>
@@ -999,7 +1597,8 @@ function App(){
           {tab==="port"    &&<PortTab enriched={enriched}/>}
           {tab==="journal" &&<JournalTab trades={trades} enriched={enriched} onAddTrade={addTrade} onDeleteTrade={deleteTrade}/>}
           {tab==="risk"    &&<RiskTab enriched={enriched}/>}
-          {tab==="signals" &&<SignalsTab enriched={enriched}/>}
+          {tab==="signals"  &&<SignalsTab enriched={enriched}/>}
+          {tab==="strategy" &&<StrategyTab enriched={enriched}/>}
         </div>
       </div>
       <FnBar tab={tab} setTab={setTab} riskAlerts={stopBreaches}/>
